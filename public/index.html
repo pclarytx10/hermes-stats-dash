@@ -3070,18 +3070,22 @@ function ingestEngineLive(payload) {
   const dtPrev = engineSamples.length ? engineSamples[engineSamples.length - 1] : null;
   const dt = dtPrev ? (now - dtPrev.t) / 1000 : 0;
   const live = readSlots(payload.slots, dt);
+  // A vLLM-style server (vLLM, Radiance) has no slots, but counts tokens as
+  // each step commits, so differencing its counters over wall time is the
+  // live rate. llama.cpp's counters only move when a request finishes.
+  const countersAreLive = !!(payload.engine && payload.engine.flavor === 'vllm');
   engineSamples.push({ t: now, m });
   if (engineSamples.length > ENGINE_MAXCOLS + 1) engineSamples.shift();
   if (dtPrev && dt > 0 && dtPrev.m && m) {
+    const preTok = Math.max(0, (m.prompt_tokens_total || 0) - (dtPrev.m.prompt_tokens_total || 0));
+    const genTok = Math.max(0, (m.tokens_predicted_total || 0) - (dtPrev.m.tokens_predicted_total || 0));
     engineDeltas.push({
-      t: now, dt,
-      preTok: Math.max(0, (m.prompt_tokens_total || 0) - (dtPrev.m.prompt_tokens_total || 0)),
+      t: now, dt, preTok, genTok,
       preSec: Math.max(0, (m.prompt_seconds_total || 0) - (dtPrev.m.prompt_seconds_total || 0)),
-      genTok: Math.max(0, (m.tokens_predicted_total || 0) - (dtPrev.m.tokens_predicted_total || 0)),
       genSec: Math.max(0, (m.tokens_predicted_seconds_total || 0) - (dtPrev.m.tokens_predicted_seconds_total || 0)),
       decodes: Math.max(0, (m.n_decode_total || 0) - (dtPrev.m.n_decode_total || 0)),
-      livePre: live ? live.preRate : null,
-      liveGen: live ? live.genRate : null,
+      livePre: live ? live.preRate : (countersAreLive ? preTok / dt : null),
+      liveGen: live ? live.genRate : (countersAreLive ? genTok / dt : null),
     });
     if (engineDeltas.length > ENGINE_MAXCOLS) engineDeltas.shift();
   }
@@ -3177,7 +3181,13 @@ function renderEngineLive(payload, live) {
       stateSub = `${live.idle} slot${live.idle === 1 ? '' : 's'} idle`;
     }
   } else if (Number(m.requests_processing) > 0) {
-    stateTxt = 'busy'; stateSub = 'slots endpoint unavailable — falling back to the gauge';
+    const n = Number(m.requests_processing);
+    stateTxt = 'busy';
+    stateSub = payload.slots_error === 'not_reported'
+      ? `${n} request${n === 1 ? '' : 's'} running`
+      : 'slots endpoint unavailable — falling back to the gauge';
+  } else if (payload.slots_error === 'not_reported') {
+    stateSub = 'No request is running.';
   }
   const deferred = Number(m.requests_deferred || 0);
   if (deferred > 0) { stateSub += ` · ${deferred} deferred`; stateClass = 'state-queued'; }
@@ -3199,7 +3209,9 @@ function renderEngineSlots(slots, slotsError) {
   const holder = $('engine-slots');
   if (!Array.isArray(slots) || !slots.length) {
     holder.replaceChildren(el('div', { class: 'empty',
-      text: 'No slot data' + (slotsError ? ` — ${slotsError}` : '') + '. Live token rates need this endpoint.' }));
+      text: slotsError === 'not_reported'
+        ? 'This engine serves vLLM-style metrics and reports no per-slot state. Live token rates are differenced from its counters.'
+        : 'No slot data' + (slotsError ? ` — ${slotsError}` : '') + '. Live token rates need this endpoint.' }));
     return;
   }
   const showPrompt = engineHasPromptFields;
