@@ -324,6 +324,41 @@ def vllm_counters(text):
     return {k: v for k, v in out.items() if v is not None}
 
 
+def radiance_slots(stats):
+    """Radiance /stats requests as llama.cpp /slots entries, one per slot.
+    Mirror of server.mjs's radianceSlots(); keep the two in step. `computed`
+    counts from the start of the prompt, reused prefix included, and carries on
+    through the output, so prompt progress is min(computed, prompt) with the
+    cached part taken out. A finished request leaves the list, so a slot with
+    none is idle. Each slot's n_ctx is an even share of the one KV pool."""
+    n = int(num_or(stats.get("max_num_seqs")))
+    pool = stats.get("kv_tokens_total")
+    n_ctx = int(pool // n) if n > 0 and isinstance(pool, (int, float)) else None
+    by_slot = {}
+    for r in stats.get("requests") or []:
+        if isinstance(r, dict) and r.get("slot") is not None:
+            by_slot.setdefault(r["slot"], r)
+    count = max([n] + [int(k) + 1 for k in by_slot if isinstance(k, int)])
+    out = []
+    for i in range(count):
+        r = by_slot.get(i)
+        if r is None:
+            out.append({"id": i, "id_task": -1, "is_processing": False, "n_ctx": n_ctx,
+                        "prompt_includes_decoded": False})
+            continue
+        prompt = num_or(r.get("prompt"))
+        cached = min(num_or(r.get("cached")), prompt)
+        read = min(num_or(r.get("computed")), prompt)
+        dec = num_or(r.get("output"))
+        out.append({"id": i, "id_task": str(r["id"]) if r.get("id") is not None else -1,
+                    "is_processing": True, "n_ctx": n_ctx, "n_prompt_tokens": prompt,
+                    "n_prompt_tokens_cache": cached,
+                    "n_prompt_tokens_processed": max(0, read - cached),
+                    "n_decoded": dec, "n_past": read + dec,
+                    "prompt_includes_decoded": False})
+    return out
+
+
 def is_strata_monitor(doc):
     return isinstance(doc, dict) and bool(doc.get("engine")) and bool(doc.get("live"))
 
@@ -499,7 +534,15 @@ class Collector:
 
     def read_slots(self):
         if self.flavor == "vllm":
-            return []                    # vLLM-style servers report no per-slot state
+            try:
+                stats = json.loads(self.get("/stats"))
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return []            # plain vLLM: no per-slot state
+                raise
+            if not isinstance(stats.get("requests"), list):
+                return []
+            return radiance_slots(stats)
         if self.flavor == "strata":
             doc = json.loads(self.get("/v1/telemetry"))
             try:

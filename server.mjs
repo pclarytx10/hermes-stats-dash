@@ -818,6 +818,61 @@ function vllmCounters(text) {
   return out
 }
 
+// Radiance's /stats lists the requests it holds, each with the slot it runs
+// in; a finished request leaves the list, so a slot with none is idle and its
+// held prefix is not reported. One request → one llama.cpp /slots entry:
+// `computed` counts from the start of the prompt, reused prefix included, and
+// carries on through the output (prompt + output − 1), so prompt progress is
+// min(computed, prompt) and the cached part is taken out of it. Slots share
+// one KV pool rather than owning a fixed context each, so each slot's n_ctx
+// is an even share of the pool: their sum is the pool, though one request may
+// run past its share. Plain vLLM has no /stats and keeps no slot table.
+// Mirrored by docs/collect.py's radiance_slots().
+function radianceSlots(stats) {
+  const n = numOr(stats.max_num_seqs, 0)
+  const pool = numOr(stats.kv_tokens_total, NaN)
+  const nCtx = n > 0 && Number.isFinite(pool) ? Math.floor(pool / n) : null
+  const bySlot = new Map()
+  for (const r of stats.requests) {
+    if (r && r.slot != null && !bySlot.has(r.slot)) bySlot.set(r.slot, r)
+  }
+  const count = Math.max(n, ...[...bySlot.keys()].map((k) => numOr(k, -1) + 1))
+  const slots = []
+  for (let id = 0; id < count; id++) {
+    const r = bySlot.get(id)
+    if (!r) {
+      slots.push({ id, id_task: -1, is_processing: false, n_ctx: nCtx, prompt_includes_decoded: false, radiance_state: 'idle' })
+      continue
+    }
+    const prompt = numOr(r.prompt)
+    const cached = Math.min(numOr(r.cached), prompt)
+    const read = Math.min(numOr(r.computed), prompt)
+    const out = numOr(r.output)
+    slots.push({
+      id,
+      id_task: r.id != null ? String(r.id) : -1,
+      is_processing: true,
+      n_ctx: nCtx,
+      n_prompt_tokens: prompt,
+      n_prompt_tokens_cache: cached,
+      n_prompt_tokens_processed: Math.max(0, read - cached),
+      n_decoded: out,
+      n_past: read + out,
+      prompt_includes_decoded: false,
+      radiance_state: r.state || null,
+    })
+  }
+  return slots
+}
+
+async function fetchRadianceSlots(engine, timeoutMs) {
+  const { json, error } = await fetchJson(`${engine.llamaUrl}/stats`, timeoutMs)
+  // vLLM-style servers without /stats expose no per-slot state.
+  if (error === 'http_404' || (!error && !Array.isArray(json?.requests))) return { slots: null, error: 'not_reported' }
+  if (error) return { slots: null, error }
+  return { slots: radianceSlots(json), error: null }
+}
+
 async function fetchJson(url, timeoutMs) {
   const { res, error } = await upstreamFetch(url, { timeoutMs })
   if (error) return { json: null, error }
@@ -886,8 +941,7 @@ async function fetchMetrics(engine, timeoutMs) {
 async function fetchSlots(engine, timeoutMs) {
   const flavor = engineFlavors.get(engine.llamaUrl)
   if (flavor === 'strata') return fetchStrataSlots(engine, timeoutMs)
-  // vLLM-style servers expose no per-slot state; the page differences counters instead.
-  if (flavor === 'vllm') return { slots: null, error: 'not_reported' }
+  if (flavor === 'vllm') return fetchRadianceSlots(engine, timeoutMs)
   const { res, error } = await upstreamFetch(`${engine.llamaUrl}/slots`, { timeoutMs })
   if (error) return { slots: null, error }
   if (!res.ok) return { slots: null, error: `http_${res.status}` }
@@ -1090,7 +1144,7 @@ async function testEngine(body) {
     out.llama.ok = true
     out.llama.metrics_enabled = true
     if (flavor === 'strata') out.llama.detail = 'Strata — read through its llama.cpp-compatible endpoints'
-    if (flavor === 'vllm') out.llama.detail = 'vLLM-style metrics (vLLM, Radiance) — no per-slot data'
+    if (flavor === 'vllm') out.llama.detail = 'vLLM-style metrics (vLLM, Radiance); slots from Radiance\'s /stats where it has one'
   } else if (error === 'metrics_disabled') {
     out.llama.ok = true
     out.llama.metrics_enabled = false

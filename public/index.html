@@ -3070,9 +3070,11 @@ function ingestEngineLive(payload) {
   const dtPrev = engineSamples.length ? engineSamples[engineSamples.length - 1] : null;
   const dt = dtPrev ? (now - dtPrev.t) / 1000 : 0;
   const live = readSlots(payload.slots, dt);
-  // A vLLM-style server (vLLM, Radiance) has no slots, but counts tokens as
-  // each step commits, so differencing its counters over wall time is the
-  // live rate. llama.cpp's counters only move when a request finishes.
+  // A vLLM-style server (vLLM, Radiance) counts tokens as each step commits,
+  // so differencing its counters over wall time is the live rate, and a better
+  // one than its slots give: a request leaves Radiance's /stats when it
+  // finishes, taking its last tokens with it. llama.cpp's counters only move
+  // when a request finishes, so there the slots are the live source.
   const countersAreLive = !!(payload.engine && payload.engine.flavor === 'vllm');
   engineSamples.push({ t: now, m });
   if (engineSamples.length > ENGINE_MAXCOLS + 1) engineSamples.shift();
@@ -3084,8 +3086,8 @@ function ingestEngineLive(payload) {
       preSec: Math.max(0, (m.prompt_seconds_total || 0) - (dtPrev.m.prompt_seconds_total || 0)),
       genSec: Math.max(0, (m.tokens_predicted_seconds_total || 0) - (dtPrev.m.tokens_predicted_seconds_total || 0)),
       decodes: Math.max(0, (m.n_decode_total || 0) - (dtPrev.m.n_decode_total || 0)),
-      livePre: live ? live.preRate : (countersAreLive ? preTok / dt : null),
-      liveGen: live ? live.genRate : (countersAreLive ? genTok / dt : null),
+      livePre: countersAreLive ? preTok / dt : (live ? live.preRate : null),
+      liveGen: countersAreLive ? genTok / dt : (live ? live.genRate : null),
     });
     if (engineDeltas.length > ENGINE_MAXCOLS) engineDeltas.shift();
   }
@@ -3210,7 +3212,7 @@ function renderEngineSlots(slots, slotsError) {
   if (!Array.isArray(slots) || !slots.length) {
     holder.replaceChildren(el('div', { class: 'empty',
       text: slotsError === 'not_reported'
-        ? 'This engine serves vLLM-style metrics and reports no per-slot state. Live token rates are differenced from its counters.'
+        ? 'This engine serves vLLM-style metrics and has no /stats, so there is no per-slot state. Live token rates are differenced from its counters.'
         : 'No slot data' + (slotsError ? ` — ${slotsError}` : '') + '. Live token rates need this endpoint.' }));
     return;
   }
