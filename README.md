@@ -528,6 +528,37 @@ the Strata server was started with an API key, Strata's separate telemetry
 key does not cover `/metrics/prometheus` or `/props`, so run it without one
 or put it behind a proxy that adds the header.
 
+#### vLLM and Radiance engines
+
+An engine row can also point at a server that answers `/metrics` with
+vLLM's Prometheus names: vLLM itself, or Radiance, which adds its own
+`radiance:*` series alongside them. As with Strata nothing in the config
+marks it; both the dashboard and the collector recognise
+`vllm:num_requests_running` in the reply and map the counters onto
+llama.cpp's names, summed across label sets:
+
+| llama.cpp name | Radiance | Plain vLLM |
+|---|---|---|
+| `requests_processing` / `requests_deferred` | `vllm:num_requests_running` / `_waiting` | same |
+| `prompt_tokens_total` | `radiance:prefill_tokens_total` | `vllm:prompt_tokens_total` − `vllm:prefix_cache_hits_total` |
+| `prompt_seconds_total` | `radiance:engine_step_seconds_total` − `_decode_total` | `vllm:request_prefill_time_seconds_sum` |
+| `tokens_predicted_total` | `radiance:decode_tokens_total` | `vllm:generation_tokens_total` |
+| `tokens_predicted_seconds_total` | `radiance:engine_step_seconds_decode_total` | `vllm:request_decode_time_seconds_sum` |
+| `n_decode_total` | `radiance:engine_steps_total` | — |
+| `prompt_tokens_cached_total` | `radiance:attn_cached_tokens_total` + `linear_cached_tokens_total` | `vllm:prefix_cache_hits_total` |
+
+What differs on the Engine tab:
+
+- **No slot table.** These servers report no per-slot state, so the live
+  **Prefill · now** and **Generation · now** rates are the token counters
+  differenced over wall time. That works because they count tokens as each
+  step commits, not when a request finishes.
+- **On completion** rates for Radiance divide by step time, not per-request
+  time: they show what the engine did, batched, and steps that carry any
+  prefill count as prefill time.
+- **Model info** comes from `/props` where it exists (Radiance), else from
+  `/v1/models` (vLLM).
+
 ### LiteLLM (Load balancing tab)
 
 One optional entry, off unless enabled on the Setup page. Unlike an engine,

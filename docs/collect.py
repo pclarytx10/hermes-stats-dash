@@ -281,6 +281,49 @@ def num_or(v, default=0):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
 
 
+def is_vllm_text(text):
+    """Radiance, like vLLM, answers /metrics with Prometheus text under vLLM's
+    names and has no /slots."""
+    return re.search(r"^vllm:num_requests_running[\s{]", text or "", re.M) is not None
+
+
+def vllm_counters(text):
+    """vLLM/Radiance counters under llama.cpp's names. Mirror of server.mjs's
+    vllmCounters(); keep the two in step. Series are summed across label sets.
+    Radiance's exact per-step counters are preferred: prefill and decode tokens
+    counted as each step commits, and step seconds split by shape (steps that
+    carry any prefill count as prefill time). Plain vLLM falls back to its
+    request histograms' sums, with prefix-cache hits taken out of the prompt
+    count, which llama.cpp's excludes."""
+    total = {}
+    for name, _labels, value in parse_prom_labeled(text):
+        total[name] = total.get(name, 0.0) + value
+    g = total.get
+    out = {"requests_processing": g("vllm:num_requests_running"),
+           "requests_deferred": g("vllm:num_requests_waiting")}
+    if "radiance:prefill_tokens_total" in total:
+        out["prompt_tokens_total"] = g("radiance:prefill_tokens_total")
+        out["tokens_predicted_total"] = g("radiance:decode_tokens_total")
+        dec = g("radiance:engine_step_seconds_decode_total")
+        if dec is not None:
+            out["tokens_predicted_seconds_total"] = dec
+            out["prompt_seconds_total"] = max(0.0, (g("radiance:engine_step_seconds_total") or 0.0) - dec)
+        out["n_decode_total"] = g("radiance:engine_steps_total")
+        attn, lin = g("radiance:attn_cached_tokens_total"), g("radiance:linear_cached_tokens_total")
+        if attn is not None or lin is not None:
+            out["prompt_tokens_cached_total"] = (attn or 0.0) + (lin or 0.0)
+    else:
+        hits = g("vllm:prefix_cache_hits_total")
+        if "vllm:prompt_tokens_total" in total:
+            out["prompt_tokens_total"] = g("vllm:prompt_tokens_total") - (hits or 0.0)
+        if hits is not None:
+            out["prompt_tokens_cached_total"] = hits
+        out["tokens_predicted_total"] = g("vllm:generation_tokens_total")
+        out["prompt_seconds_total"] = g("vllm:request_prefill_time_seconds_sum")
+        out["tokens_predicted_seconds_total"] = g("vllm:request_decode_time_seconds_sum")
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def is_strata_monitor(doc):
     return isinstance(doc, dict) and bool(doc.get("engine")) and bool(doc.get("live"))
 
@@ -399,7 +442,7 @@ class Collector:
         # Any of these going backwards means the server restarted. n_decode
         # alone is not enough: Strata does not report it.
         self.last_counters = dict(zip(("n_decode", "predicted", "prompt"), row[1:])) if row else {}
-        self.flavor = None               # "llama.cpp" | "strata", from the /metrics reply
+        self.flavor = None               # "llama.cpp" | "strata" | "vllm", from the /metrics reply
 
     def _add_missing_columns(self, table, columns):
         """CREATE TABLE IF NOT EXISTS silently does nothing to a table that already
@@ -445,6 +488,9 @@ class Collector:
                 raise ValueError("/metrics answered JSON that is not Strata's monitor document")
             self.flavor = "strata"
             return self.read_prom("/metrics/prometheus")
+        if is_vllm_text(body):
+            self.flavor = "vllm"
+            return vllm_counters(body)
         m = parse_prom(body)
         if "prompt_tokens_total" not in m:
             raise ValueError("response did not look like llama.cpp metrics")
@@ -452,6 +498,8 @@ class Collector:
         return m
 
     def read_slots(self):
+        if self.flavor == "vllm":
+            return []                    # vLLM-style servers report no per-slot state
         if self.flavor == "strata":
             doc = json.loads(self.get("/v1/telemetry"))
             try:
@@ -482,7 +530,7 @@ class Collector:
         if dgs.get("n_ctx"):
             self.set_meta("n_ctx", dgs["n_ctx"])
         # Strata reports no model file or build, only the alias it serves under.
-        if p.get("model_path") is None and p.get("model_alias") is not None:
+        if not p.get("model_path") and p.get("model_alias"):
             p["model_path"] = p["model_alias"]
         if p.get("build_info") is None and self.flavor == "strata":
             p["build_info"] = "Strata"

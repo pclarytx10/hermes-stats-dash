@@ -698,7 +698,7 @@ async function upstreamFetch(url, { timeoutMs, headers } = {}) {
 // fields here. Detected from the /metrics reply, not configured: an engine row
 // stays a URL whichever server answers it. Mirrored by docs/collect.py.
 
-const engineFlavors = new Map() // llamaUrl -> 'llama.cpp' | 'strata'
+const engineFlavors = new Map() // llamaUrl -> 'llama.cpp' | 'strata' | 'vllm'
 
 function isStrataMonitor(json) {
   return !!(json && typeof json === 'object' && json.engine && json.live)
@@ -765,6 +765,59 @@ function strataSoloSlot(live, requests) {
   }
 }
 
+// ── vLLM-compatible engines (vLLM, Radiance) ────────────────────────
+//
+// Radiance, like vLLM, answers /metrics with Prometheus text under vLLM's
+// names (vllm:num_requests_running, vllm:prompt_tokens_total, …), adds its own
+// radiance:* series, and has no /slots. Its counters are mapped onto
+// llama.cpp's names here so the page, the health badge and the history all
+// read one shape. Series are summed across label sets (vLLM labels by engine
+// index and finish reason). Mirrored by docs/collect.py's vllm_counters().
+//
+// Radiance's exact per-step counters are preferred where present: prefill and
+// decode tokens counted as each step commits (vLLM's prompt_tokens_total
+// counts reused prefix too), and step seconds split by shape. Plain vLLM falls
+// back to its request histograms' sums.
+
+function isVllmText(text) {
+  return /^vllm:num_requests_running[\s{]/m.test(String(text || ''))
+}
+
+function vllmCounters(text) {
+  const sum = {}
+  for (const { name, value } of parsePromLabeled(text)) sum[name] = (sum[name] || 0) + value
+  const has = (k) => k in sum
+  const out = {
+    requests_processing: sum['vllm:num_requests_running'],
+    requests_deferred: sum['vllm:num_requests_waiting'],
+  }
+  if (has('radiance:prefill_tokens_total')) {
+    out.prompt_tokens_total = sum['radiance:prefill_tokens_total']
+    out.tokens_predicted_total = sum['radiance:decode_tokens_total']
+    if (has('radiance:engine_step_seconds_decode_total')) {
+      // Steps that carry any prefill (prefill-only and mixed) count as prefill time.
+      out.tokens_predicted_seconds_total = sum['radiance:engine_step_seconds_decode_total']
+      out.prompt_seconds_total = Math.max(0,
+        (sum['radiance:engine_step_seconds_total'] || 0) - sum['radiance:engine_step_seconds_decode_total'])
+    }
+    out.n_decode_total = sum['radiance:engine_steps_total']
+    if (has('radiance:attn_cached_tokens_total') || has('radiance:linear_cached_tokens_total')) {
+      out.prompt_tokens_cached_total =
+        (sum['radiance:attn_cached_tokens_total'] || 0) + (sum['radiance:linear_cached_tokens_total'] || 0)
+    }
+  } else {
+    // vLLM's prompt count includes prefix-cache hits; llama.cpp's does not.
+    const hits = sum['vllm:prefix_cache_hits_total']
+    if (has('vllm:prompt_tokens_total')) out.prompt_tokens_total = sum['vllm:prompt_tokens_total'] - (hits || 0)
+    if (hits != null) out.prompt_tokens_cached_total = hits
+    out.tokens_predicted_total = sum['vllm:generation_tokens_total']
+    out.prompt_seconds_total = sum['vllm:request_prefill_time_seconds_sum']
+    out.tokens_predicted_seconds_total = sum['vllm:request_decode_time_seconds_sum']
+  }
+  for (const k of Object.keys(out)) if (!Number.isFinite(out[k])) delete out[k]
+  return out
+}
+
 async function fetchJson(url, timeoutMs) {
   const { res, error } = await upstreamFetch(url, { timeoutMs })
   if (error) return { json: null, error }
@@ -819,14 +872,22 @@ async function fetchMetrics(engine, timeoutMs) {
     return { metrics: null, error: 'metrics_disabled', flavor: 'llama.cpp' }
   }
   if (!res.ok) return { metrics: null, error: `http_${res.status}`, flavor: engineFlavors.get(base) || null }
-  const parsed = parseProm(await res.text())
+  const text = await res.text()
+  if (isVllmText(text)) {
+    engineFlavors.set(base, 'vllm')
+    return { metrics: vllmCounters(text), error: null, flavor: 'vllm' }
+  }
+  const parsed = parseProm(text)
   if (!('requests_processing' in parsed)) return { metrics: null, error: 'unexpected_response', flavor: null }
   engineFlavors.set(base, 'llama.cpp')
   return { metrics: parsed, error: null, flavor: 'llama.cpp' }
 }
 
 async function fetchSlots(engine, timeoutMs) {
-  if (engineFlavors.get(engine.llamaUrl) === 'strata') return fetchStrataSlots(engine, timeoutMs)
+  const flavor = engineFlavors.get(engine.llamaUrl)
+  if (flavor === 'strata') return fetchStrataSlots(engine, timeoutMs)
+  // vLLM-style servers expose no per-slot state; the page differences counters instead.
+  if (flavor === 'vllm') return { slots: null, error: 'not_reported' }
   const { res, error } = await upstreamFetch(`${engine.llamaUrl}/slots`, { timeoutMs })
   if (error) return { slots: null, error }
   if (!res.ok) return { slots: null, error: `http_${res.status}` }
@@ -840,9 +901,28 @@ async function fetchSlots(engine, timeoutMs) {
   return { slots: json, error: null }
 }
 
+// Plain vLLM has no /props; its /v1/models names the model and its context.
+async function fetchVllmModelProps(engine, timeoutMs) {
+  const { json, error } = await fetchJson(`${engine.llamaUrl}/v1/models`, timeoutMs)
+  const m = Array.isArray(json?.data) ? json.data[0] : null
+  if (error || !m) return { props: null, error: error || 'unexpected_response' }
+  const ctx = Number(m.max_model_len)
+  return {
+    props: {
+      model_path: m.id || null,
+      build_info: m.owned_by === 'vllm' ? 'vLLM' : m.owned_by || 'vLLM-compatible',
+      total_slots: null,
+      n_ctx: Number.isFinite(ctx) ? ctx : null,
+      endpoint_metrics: null,
+    },
+    error: null,
+  }
+}
+
 async function fetchProps(engine, timeoutMs) {
   const { res, error } = await upstreamFetch(`${engine.llamaUrl}/props`, { timeoutMs })
   if (error) return { props: null, error }
+  if (res.status === 404 && engineFlavors.get(engine.llamaUrl) === 'vllm') return fetchVllmModelProps(engine, timeoutMs)
   if (!res.ok) return { props: null, error: `http_${res.status}` }
   let json
   try {
@@ -1010,6 +1090,7 @@ async function testEngine(body) {
     out.llama.ok = true
     out.llama.metrics_enabled = true
     if (flavor === 'strata') out.llama.detail = 'Strata — read through its llama.cpp-compatible endpoints'
+    if (flavor === 'vllm') out.llama.detail = 'vLLM-style metrics (vLLM, Radiance) — no per-slot data'
   } else if (error === 'metrics_disabled') {
     out.llama.ok = true
     out.llama.metrics_enabled = false
