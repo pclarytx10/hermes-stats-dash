@@ -25,9 +25,10 @@ sits between them.
 - **Load balancing** — *only when a LiteLLM proxy is configured.* Which
   deployment the proxy routed each request to, and whether any of them is
   failing or has been cooled down out of rotation.
-- **Engine** — supply-side telemetry read straight from a llama.cpp server's
-  `/metrics`, `/slots`, and `/props`, plus recorded history from a small
-  companion collector.
+- **Engine** — supply-side telemetry read straight from the inference
+  server (llama.cpp, Strata, Radiance or vLLM; see
+  [Supported engines](#supported-engines)), plus recorded history from a
+  small companion collector.
 
 **Hermes and Engine are different populations, not two views of the same
 number.** llama.cpp sees every client on the endpoint, hermes included;
@@ -498,6 +499,28 @@ an equivalent fallback:
 | `LLAMA_SERVER_URL` | e.g. `http://127.0.0.1:8080` |
 | `LLAMA_COLLECTOR_URL` | e.g. `http://127.0.0.1:8081` (optional) |
 
+#### Supported engines
+
+`llamaUrl` can point at any of four servers. Nothing in an engine row says
+which: the dashboard and the collector both work it out from the server's
+`/metrics` reply on the first poll, and check again if that URL starts
+answering differently. Everything is read into llama.cpp's shape, so the
+Engine tab, the health badge and the recorded history work the same way for
+each.
+
+| Engine | Recognised by | Counters | Slot table | Model info | Prompt cache reuse |
+|---|---|---|---|---|---|
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` | Prometheus text with `llamacpp:*` names | `/metrics` | `/slots` | `/props` | per request, from the slots |
+| [Strata](https://github.com/Niko1221/Strata) | `/metrics` answers a JSON monitor document | `/metrics/prometheus` | `/v1/telemetry`, reshaped | `/props` (`model_alias`) | since server start, from the counters |
+| Radiance | Prometheus text with `vllm:*` names, plus `radiance:*` series | `/metrics`, mapped | `/stats`, reshaped | `/props` | per request, from the slots |
+| [vLLM](https://github.com/vllm-project/vllm) | Prometheus text with `vllm:*` names | `/metrics`, mapped | none | `/v1/models` | since server start, from the counters |
+
+The **Test connection** button on the Setup page names the engine type it
+found. Every engine must answer these endpoints without an API key: engine
+rows hold no credentials. llama.cpp needs `--metrics`; without it, the tab
+runs in a slots-only mode. The sections below cover what differs for each non-llama.cpp
+engine.
+
 #### Strata engines
 
 An engine row can also point at a [Strata](https://github.com/Niko1221/Strata) server, a
@@ -549,10 +572,26 @@ llama.cpp's names, summed across label sets:
 
 What differs on the Engine tab:
 
-- **No slot table.** These servers report no per-slot state, so the live
-  **Prefill · now** and **Generation · now** rates are the token counters
-  differenced over wall time. That works because they count tokens as each
-  step commits, not when a request finishes.
+- **Live rates** (**Prefill · now**, **Generation · now**) are the token
+  counters differenced over wall time, for both. That works because these
+  servers count tokens as each step commits, not when a request finishes.
+- **Slots (Radiance).** Radiance's `/stats` lists each request it holds and
+  the slot it runs in, and each one becomes a slot row:
+
+  | llama.cpp slot field | From the `/stats` request |
+  |---|---|
+  | `n_prompt_tokens` | `prompt` |
+  | `n_prompt_tokens_cache` | `cached` |
+  | `n_prompt_tokens_processed` | `min(computed, prompt)` − `cached` (`computed` counts from the start of the prompt, reused prefix included, and carries on through the output) |
+  | `n_decoded` | `output` |
+  | `n_ctx` | the KV pool (`kv_tokens_total`) shared evenly across `max_num_seqs` slots |
+
+  A finished request leaves `/stats`, so an idle slot shows no held prefix.
+  The slots share one KV pool rather than owning a fixed context each: one
+  request may run past its even share, and the slots' context still adds up
+  to the pool.
+- **No slot table (plain vLLM).** vLLM reports no per-slot state, so the slot
+  table explains that instead.
 - **On completion** rates for Radiance divide by step time, not per-request
   time: they show what the engine did, batched, and steps that carry any
   prefill count as prefill time.
