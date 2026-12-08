@@ -3752,6 +3752,10 @@ function badgeHostPort(url) {
 // requests", which would misattribute traffic hermes cannot see (see the
 // plan doc's attribution boundary in §1). The badge is the UI surface most
 // likely to trip that failure mode.
+// What fetchMetrics detected answering at the engine's URL. Unknown (not yet
+// detected, or unreachable) says just "Engine" rather than guess a server.
+const ENGINE_FLAVOR_NAMES = { 'llama.cpp': 'llama.cpp', strata: 'Strata', vllm: 'vLLM / Radiance' };
+
 function renderEngineBadge(health) {
   const btn = $('engine-badge');
   if (!badgeEngine) { btn.hidden = true; return; }
@@ -3791,7 +3795,8 @@ function renderEngineBadge(health) {
   btn.hidden = false;
   btn.dataset.state = state;
   btn.replaceChildren(el('span', { class: 'dot' }), el('span', { text: visible }));
-  const fullText = `llama.cpp @ ${host} — ${ariaTail} Click to open the Engine tab.`;
+  const server = ENGINE_FLAVOR_NAMES[h.engine?.flavor] || 'Engine';
+  const fullText = `${server} @ ${host} — ${ariaTail} Click to open the Engine tab.`;
   btn.setAttribute('aria-label', fullText);
   btn.title = fullText;
 }

@@ -1083,12 +1083,12 @@ async function cachedTotalSlots(engine) {
  * good answer, which only the polling client knows.
  */
 async function buildEngineHealth(engine) {
-  const [{ metrics, error }, total_slots] = await Promise.all([
+  const [{ metrics, error, flavor }, total_slots] = await Promise.all([
     fetchMetrics(engine, HEALTH_TIMEOUT_MS),
     cachedTotalSlots(engine),
   ])
   const base = {
-    engine: { id: engine.id, label: engine.label, llama_url: engine.llamaUrl },
+    engine: { id: engine.id, label: engine.label, llama_url: engine.llamaUrl, flavor: flavor || null },
     total_slots,
     requests_processing: null,
     requests_deferred: null,
