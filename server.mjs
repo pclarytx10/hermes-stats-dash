@@ -1721,7 +1721,9 @@ function windowDays(days) {
 // never an attribution.
 function looksLocallyHosted(name) {
   const n = String(name || '')
-  return /\.gguf$/i.test(n) || /\bq[2-8][_-]?k?(_[a-z]+)?\b/i.test(n)
+  // A quant tag (Q4, Q4_K_M, IQ3_S) as its own segment. Not `\b`: `_` is a
+  // word character, so `\bq4` misses llama-server aliases like `Qwen4_35B_Q4`.
+  return /\.gguf$/i.test(n) || /(?:^|[^a-z0-9])i?q[1-8](?:[_-]?k)?(?:_[a-z]+)?(?![a-z0-9])/i.test(n)
 }
 
 const emptySide = () => ({ input: 0, output: 0, reasoning: 0, cache_read: 0, cost: 0 })
