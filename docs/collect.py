@@ -1103,6 +1103,9 @@ def main():
                          "or LITELLM_MASTER_KEY environment variable: a key "
                          "passed here is visible in ps(1) to every user on the "
                          "host.")
+    ap.add_argument("--serve-only", action="store_true",
+                    help="Serve the history already in --db without polling "
+                         "anything, e.g. for a host that has been retired.")
     a = ap.parse_args()
 
     # LITELLM_MASTER_KEY is the name LiteLLM's own config reads, so the unit can
@@ -1110,6 +1113,14 @@ def main():
     # duplicating the key into a second one.
     litellm_key = (a.litellm_key or os.environ.get("LITELLM_API_KEY")
                    or os.environ.get("LITELLM_MASTER_KEY", ""))
+
+    if a.serve_only:
+        # No Collector: it would record a failed sample every interval.
+        if not os.path.isfile(a.db):
+            ap.error("--serve-only: no database at %s" % a.db)
+        print("serve only: %s ; api on %s:%d" % (a.db, a.bind, a.port), flush=True)
+        ThreadingHTTPServer((a.bind, a.port), make_handler(a.db)).serve_forever()
+        return
 
     if not a.server and not a.litellm:
         ap.error("--server '' needs --litellm: nothing left to collect")

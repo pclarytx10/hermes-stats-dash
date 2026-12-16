@@ -826,6 +826,36 @@ not merely answering, by calling it twice: `rows` **and** `ok_rows` should both
 climb by about `interval⁻¹` per second. `rows` climbing alone means it is
 polling an address llama-server no longer holds.
 
+### Retiring an engine host (`--serve-only`)
+
+The Usage tab's engine totals are rebuilt from the collectors of the engines
+currently configured. Removing an engine, or losing its collector, removes its
+past usage from those totals too. To keep the history of a host that is going
+away, serve its database from a machine that is staying:
+
+1. Stop the collector on the old host:
+   `systemctl --user disable --now llamacpp-telemetry.service`.
+2. Copy its database using SQLite's backup API, so that anything still in the
+   write-ahead log is included, then move `history.db` to the new machine:
+
+   ```sh
+   python3 -c 'import os, sqlite3; s = sqlite3.connect(os.path.expanduser("~/llamacpp-telemetry/telemetry.db")); d = sqlite3.connect("history.db"); s.backup(d); d.execute("PRAGMA journal_mode=DELETE")'
+   ```
+
+3. Serve it there, under a service manager so it survives a reboot:
+
+   ```sh
+   python3 collect.py --serve-only --db /path/to/history.db --port 8082
+   ```
+
+4. Under Setup → Engines, change that engine's collector URL to the new
+   address. Keep the engine entry and its model map.
+
+`--serve-only` polls nothing and records nothing; without it, a collector
+pointed at a dead server would add a failed sample every interval. It exits if
+the database does not exist. The engine's live view shows it as down once the
+old host is off, while its recorded history stays in the totals.
+
 ## Running this dashboard as a service
 
 `npm start` is fine for trying it out, but it dies with the terminal
